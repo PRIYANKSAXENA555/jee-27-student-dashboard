@@ -2,4 +2,6 @@ streamlit
 pandas
 plotly
 numpy
-openpyxl
+st-gsheets-connection
+google-auth
+gspread
