@@ -5,7 +5,8 @@ import numpy as np
 import re
 from collections import Counter
 import warnings
-import os
+from streamlit_gsheets import GSheetsConnection
+
 warnings.filterwarnings('ignore')
 
 # Page configuration
@@ -19,19 +20,10 @@ st.title("🎓 JEE Student Performance Dashboard")
 st.markdown("---")
 
 # ============================================================
-# FIXED FILE PATH
-# ============================================================
-EXCEL_FILE_PATH = "Master Sheet.xlsx"
-
-if not os.path.exists(EXCEL_FILE_PATH):
-    st.error(f"❌ Excel file not found at: {EXCEL_FILE_PATH}")
-    st.stop()
-
-# ============================================================
 # HELPER FUNCTIONS
 # ============================================================
 def detect_test_type(sheet_name):
-    if sheet_name.upper().startswith("BRTEST"):
+    if "BRTEST" in sheet_name.upper() or "CET" in sheet_name.upper():
         return "BRTEST"
     return "BTEST"
 
@@ -58,21 +50,44 @@ def get_weakest_subject(phy_rank, chem_rank, math_rank):
         return weakest
     return "Balanced"
 
-@st.cache_data
-def load_excel_data(file_hash):
-    """file_hash parameter ensures cache is refreshed when file changes"""
+# ============================================================
+# LOAD DATA FROM GOOGLE SHEETS (Multi-Tab)
+# ============================================================
+@st.cache_data(ttl=600) # Refreshes every 10 minutes
+def load_google_sheet_data():
     all_student_data = {}
     test_metadata = {}
     
     try:
-        xl = pd.ExcelFile(EXCEL_FILE_PATH)
+        conn = st.connection("gsheets", type=GSheetsConnection)
         
-        test_sheets = []
-        for s in xl.sheet_names:
-            s_upper = s.upper()
-            if "SUMMARY" not in s_upper and "ANALYSIS" not in s_upper and "SHEET20" not in s_upper:
-                test_sheets.append(s)
+        # 1. Get the URL of your Google Sheet (You will need to provide this in Secrets)
+        spreadsheet_url = st.secrets["connections"]["gsheets"]["spreadsheet"]
         
+        # 2. We need to know all the tab names. We do this by reading the sheet metadata.
+        # Since st-gsheets-connection doesn't natively list all tabs easily, 
+        # we read the first tab to get the connection working, then use gspread to list tabs.
+        import gspread
+        from google.oauth2.service_account import Credentials
+        
+        # Authenticate with gspread to get tab names
+        creds_dict = dict(st.secrets["connections"]["gsheets"])
+        creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
+        scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+        creds = Credentials.from_service_account_info(creds_dict, scopes=scope)
+        client = gspread.authorize(creds)
+        
+        # Extract Spreadsheet ID from URL
+        sheet_id = spreadsheet_url.split("/d/")[1].split("/")[0]
+        workbook = client.open_by_key(sheet_id)
+        
+        # Get all tab names
+        all_tabs = [ws.title for ws in workbook.worksheets()]
+        
+        # Filter out tabs you don't want (like Instructions or empty tabs)
+        test_sheets = [t for t in all_tabs if "SHEET" not in t.upper() and "INSTRUCTION" not in t.upper()]
+        
+        # 3. Loop through each tab and process it
         for idx, sheet in enumerate(test_sheets, start=1):
             test_type = detect_test_type(sheet)
             
@@ -90,7 +105,11 @@ def load_excel_data(file_hash):
             }
 
             try:
-                df = pd.read_excel(xl, sheet_name=sheet, skiprows=7)
+                # Read the specific worksheet, skipping the first 7 rows (headers)
+                df = conn.read(spreadsheet=spreadsheet_url, worksheet=sheet, skiprows=7)
+                
+                # Clean up dataframe to ensure we only have valid rows
+                df = df.dropna(how='all') # Drop completely empty rows
                 
                 if len(df.columns) >= 10:
                     overall_rank_col = df.columns[0]
@@ -145,36 +164,32 @@ def load_excel_data(file_hash):
                             "overall_rank": overall_rank if pd.notna(overall_rank) else None,
                             "type": test_type
                         }
-                        
             except Exception as e:
+                # If a tab is empty or fails, skip it silently
                 continue
-        
+                
         return all_student_data, test_metadata
         
     except Exception as e:
-        st.error(f"Error loading file: {str(e)}")
+        st.error(f"Error loading Google Sheet: {str(e)}")
         return None, None
 
 # ============================================================
-# LOAD DATA WITH CACHE BUSTING
+# LOAD DATA & SIDEBAR
 # ============================================================
-# Get file modification time & size - this changes when file is updated
-file_mtime = os.path.getmtime(EXCEL_FILE_PATH)
-file_size = os.path.getsize(EXCEL_FILE_PATH)
-file_hash = f"{file_mtime}_{file_size}"
-
-# Show file info in sidebar for verification
 with st.sidebar:
-    st.write("### 📁 File Info")
-    st.write(f"**Last Modified:** {pd.Timestamp(file_mtime, unit='s').strftime('%Y-%m-%d %H:%M:%S')}")
-    st.write(f"**Size:** {file_size / 1024:.1f} KB")
+    st.write("### 📁 Data Source")
+    st.write("**Connected to Google Sheets**")
     if st.button("🔄 Force Refresh Data"):
         st.cache_data.clear()
         st.rerun()
 
-with st.spinner("🔄 Loading student data..."):
-    all_student_data, test_metadata = load_excel_data(file_hash)
+with st.spinner("🔄 Loading student data from Google Sheets..."):
+    all_student_data, test_metadata = load_google_sheet_data()
 
+# ============================================================
+# RENDER DASHBOARD
+# ============================================================
 if all_student_data and len(all_student_data) > 0:
     st.success(f"✅ Loaded {len(all_student_data)} students and {len(test_metadata)} tests!")
     
@@ -430,6 +445,6 @@ if all_student_data and len(all_student_data) > 0:
                     st.write(f"• {m}")
             
             st.markdown("---")
-            st.caption(f"✅ Dashboard | File last updated: {pd.Timestamp(file_mtime, unit='s').strftime('%Y-%m-%d %H:%M')}")
+            st.caption(f"✅ Dashboard | Data synced from Google Sheets")
 else:
-    st.error("❌ No student data found in the file.")
+    st.error("❌ No student data found. Check your Google Sheet permissions and formatting.")
